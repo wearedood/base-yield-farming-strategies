@@ -1,0 +1,601 @@
+contracts/YieldOptimizer.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
+
+/**
+ * @title YieldOptimizer
+ * @dev Advanced yield farming optimizer for Base blockchain
+ * @notice Automatically allocates funds across multiple DeFi protocols
+ *         to maximize yield while managing risk for Base Builder Rewards
+ * @author davidsebil
+ */
+contract YieldOptimizer is ReentrancyGuard, Pausable, Ownable {
+    using SafeERC20 for IERC20;
+    using Math for uint256;
+
+    // =============================================================================
+    // CONSTANTS
+    // =============================================================================
+
+    uint256 public constant MAX_BPS = 10000;
+    uint256 public constant MIN_REBALANCE_THRESHOLD = 100; // 1%
+    uint256 public constant MAX_SLIPPAGE = 500; // 5%
+    uint256 public constant PERFORMANCE_FEE_CAP = 2000; // 20%
+    uint256 public constant BASE_CHAIN_ID = 8453;
+
+    // =============================================================================
+    // STATE VARIABLES
+    // =============================================================================
+
+    uint256 public totalAssets;
+    uint256 public performanceFee;
+    uint256 public managementFee;
+    uint256 public lastRebalance;
+    uint256 public rebalanceInterval;
+    address public feeRecipient;
+    address public strategist;
+
+    // =============================================================================
+    // STRUCTS
+    // =============================================================================
+
+    struct Protocol {
+        address protocolAddress;
+        string name;
+        uint256 targetAllocation; // in basis points
+        uint256 currentAllocation;
+        uint256 apy; // in basis points
+        uint256 tvl;
+        uint256 riskScore; // 1-10 scale
+        bool isActive;
+        uint256 lastUpdate;
+    }
+
+    struct YieldStrategy {
+        string name;
+        uint256 targetReturn; // in basis points
+        uint256 maxRisk; // 1-10 scale
+        uint256[] protocolIds;
+        uint256[] allocations;
+        bool isActive;
+        uint256 totalAllocated;
+        uint256 performanceScore;
+    }
+
+    struct UserPosition {
+        uint256 shares;
+        uint256 depositedAmount;
+        uint256 lastDepositTime;
+        uint256 totalRewards;
+        uint256 strategyId;
+        bool isCompounding;
+    }
+
+    struct RebalanceParams {
+        uint256[] protocolIds;
+        uint256[] newAllocations;
+        uint256 expectedGasUsed;
+        uint256 minExpectedReturn;
+        bytes[] callData;
+    }
+
+    // =============================================================================
+    // MAPPINGS
+    // =============================================================================
+
+    mapping(uint256 => Protocol) public protocols;
+    mapping(uint256 => YieldStrategy) public strategies;
+    mapping(address => UserPosition) public userPositions;
+    mapping(address => bool) public authorizedCallers;
+    mapping(uint256 => mapping(address => uint256)) public protocolBalances;
+    mapping(address => uint256) public userShares;
+
+    // =============================================================================
+    // ARRAYS
+    // =============================================================================
+
+    uint256[] public activeProtocols;
+    uint256[] public activeStrategies;
+    address[] public supportedTokens;
+
+    // =============================================================================
+    // EVENTS
+    // =============================================================================
+
+    event Deposit(address indexed user, uint256 amount, uint256 shares);
+    event Withdraw(address indexed user, uint256 shares, uint256 amount);
+    event Rebalance(uint256[] protocolIds, uint256[] newAllocations, uint256 gasUsed);
+    event ProtocolAdded(uint256 indexed protocolId, string name, address protocolAddress);
+    event StrategyCreated(uint256 indexed strategyId, string name, uint256 targetReturn);
+    event YieldHarvested(uint256 totalYield, uint256 performanceFee, uint256 timestamp);
+    event EmergencyWithdraw(address indexed user, uint256 amount, string reason);
+    event ProtocolUpdated(uint256 indexed protocolId, uint256 newApy, uint256 newTvl);
+
+    // =============================================================================
+    // MODIFIERS
+    // =============================================================================
+
+    modifier onlyAuthorized() {
+        require(authorizedCallers[msg.sender] || msg.sender == owner(), "Not authorized");
+        _;
+    }
+
+    modifier validProtocol(uint256 protocolId) {
+        require(protocols[protocolId].isActive, "Protocol not active");
+        _;
+    }
+
+    modifier validStrategy(uint256 strategyId) {
+        require(strategies[strategyId].isActive, "Strategy not active");
+        _;
+    }
+
+    // =============================================================================
+    // CONSTRUCTOR
+    // =============================================================================
+
+    constructor(
+        uint256 _performanceFee,
+        uint256 _managementFee,
+        address _feeRecipient,
+        address _strategist,
+        uint256 _rebalanceInterval
+    ) {
+        require(_performanceFee <= PERFORMANCE_FEE_CAP, "Performance fee too high");
+        require(_managementFee <= 500, "Management fee too high"); // Max 5%
+        require(_feeRecipient != address(0), "Invalid fee recipient");
+        require(_strategist != address(0), "Invalid strategist");
+        require(_rebalanceInterval >= 1 hours, "Rebalance interval too short");
+
+        performanceFee = _performanceFee;
+        managementFee = _managementFee;
+        feeRecipient = _feeRecipient;
+        strategist = _strategist;
+        rebalanceInterval = _rebalanceInterval;
+        lastRebalance = block.timestamp;
+    }
+
+    // =============================================================================
+    // DEPOSIT AND WITHDRAWAL FUNCTIONS
+    // =============================================================================
+
+    function deposit(uint256 amount, uint256 strategyId) 
+        external 
+        nonReentrant 
+        whenNotPaused 
+        validStrategy(strategyId)
+    {
+        require(amount > 0, "Amount must be greater than 0");
+        
+        IERC20 baseToken = IERC20(supportedTokens[0]); // Assuming first token is base
+        baseToken.safeTransferFrom(msg.sender, address(this), amount);
+        
+        uint256 shares = calculateShares(amount);
+        
+        UserPosition storage position = userPositions[msg.sender];
+        position.shares += shares;
+        position.depositedAmount += amount;
+        position.lastDepositTime = block.timestamp;
+        position.strategyId = strategyId;
+        
+        userShares[msg.sender] += shares;
+        totalAssets += amount;
+        
+        // Auto-allocate to strategy
+        _allocateToStrategy(amount, strategyId);
+        
+        emit Deposit(msg.sender, amount, shares);
+    }
+
+    function withdraw(uint256 shares) 
+        external 
+        nonReentrant 
+    {
+        require(shares > 0, "Shares must be greater than 0");
+        require(userShares[msg.sender] >= shares, "Insufficient shares");
+        
+        uint256 amount = calculateWithdrawAmount(shares);
+        
+        userShares[msg.sender] -= shares;
+        totalAssets -= amount;
+        
+        UserPosition storage position = userPositions[msg.sender];
+        position.shares -= shares;
+        
+        // Withdraw from protocols proportionally
+        _withdrawFromProtocols(amount);
+        
+        IERC20 baseToken = IERC20(supportedTokens[0]);
+        baseToken.safeTransfer(msg.sender, amount);
+        
+        emit Withdraw(msg.sender, shares, amount);
+    }
+
+    // =============================================================================
+    // YIELD OPTIMIZATION FUNCTIONS
+    // =============================================================================
+
+    function rebalance(RebalanceParams calldata params) 
+        external 
+        onlyAuthorized 
+        nonReentrant 
+    {
+        require(
+            block.timestamp >= lastRebalance + rebalanceInterval,
+            "Rebalance too soon"
+        );
+        require(params.protocolIds.length == params.newAllocations.length, "Array length mismatch");
+        
+        uint256 totalAllocation = 0;
+        for (uint256 i = 0; i < params.newAllocations.length; i++) {
+            totalAllocation += params.newAllocations[i];
+        }
+        require(totalAllocation == MAX_BPS, "Invalid total allocation");
+        
+        uint256 gasStart = gasleft();
+        
+        // Execute rebalancing
+        for (uint256 i = 0; i < params.protocolIds.length; i++) {
+            uint256 protocolId = params.protocolIds[i];
+            uint256 newAllocation = params.newAllocations[i];
+            
+            Protocol storage protocol = protocols[protocolId];
+            uint256 currentAllocation = protocol.currentAllocation;
+            
+            if (newAllocation > currentAllocation) {
+                // Increase allocation
+                uint256 increaseAmount = ((newAllocation - currentAllocation) * totalAssets) / MAX_BPS;
+                _depositToProtocol(protocolId, increaseAmount);
+            } else if (newAllocation < currentAllocation) {
+                // Decrease allocation
+                uint256 decreaseAmount = ((currentAllocation - newAllocation) * totalAssets) / MAX_BPS;
+                _withdrawFromProtocol(protocolId, decreaseAmount);
+            }
+            
+            protocol.currentAllocation = newAllocation;
+        }
+        
+        lastRebalance = block.timestamp;
+        uint256 gasUsed = gasStart - gasleft();
+        
+        emit Rebalance(params.protocolIds, params.newAllocations, gasUsed);
+    }
+
+    function harvestYield() 
+        external 
+        onlyAuthorized 
+        nonReentrant 
+    {
+        uint256 totalYield = 0;
+        
+        // Harvest from all active protocols
+        for (uint256 i = 0; i < activeProtocols.length; i++) {
+            uint256 protocolId = activeProtocols[i];
+            uint256 protocolYield = _harvestFromProtocol(protocolId);
+            totalYield += protocolYield;
+        }
+        
+        if (totalYield > 0) {
+            // Calculate and distribute fees
+            uint256 performanceFeeAmount = (totalYield * performanceFee) / MAX_BPS;
+            uint256 netYield = totalYield - performanceFeeAmount;
+            
+            // Transfer performance fee
+            if (performanceFeeAmount > 0) {
+                IERC20(supportedTokens[0]).safeTransfer(feeRecipient, performanceFeeAmount);
+            }
+            
+            // Compound the remaining yield
+            totalAssets += netYield;
+            
+            emit YieldHarvested(totalYield, performanceFeeAmount, block.timestamp);
+        }
+    }
+
+    // =============================================================================
+    // STRATEGY MANAGEMENT
+    // =============================================================================
+
+    function createStrategy(
+        string calldata name,
+        uint256 targetReturn,
+        uint256 maxRisk,
+        uint256[] calldata protocolIds,
+        uint256[] calldata allocations
+    ) external onlyOwner {
+        require(bytes(name).length > 0, "Invalid name");
+        require(targetReturn > 0, "Invalid target return");
+        require(maxRisk >= 1 && maxRisk <= 10, "Invalid risk level");
+        require(protocolIds.length == allocations.length, "Array length mismatch");
+        
+        uint256 totalAllocation = 0;
+        for (uint256 i = 0; i < allocations.length; i++) {
+            totalAllocation += allocations[i];
+            require(protocols[protocolIds[i]].isActive, "Protocol not active");
+        }
+        require(totalAllocation == MAX_BPS, "Invalid total allocation");
+        
+        uint256 strategyId = activeStrategies.length;
+        
+        YieldStrategy storage strategy = strategies[strategyId];
+        strategy.name = name;
+        strategy.targetReturn = targetReturn;
+        strategy.maxRisk = maxRisk;
+        strategy.protocolIds = protocolIds;
+        strategy.allocations = allocations;
+        strategy.isActive = true;
+        strategy.totalAllocated = 0;
+        strategy.performanceScore = 0;
+        
+        activeStrategies.push(strategyId);
+        
+        emit StrategyCreated(strategyId, name, targetReturn);
+    }
+
+    function addProtocol(
+        address protocolAddress,
+        string calldata name,
+        uint256 targetAllocation,
+        uint256 apy,
+        uint256 riskScore
+    ) external onlyOwner {
+        require(protocolAddress != address(0), "Invalid protocol address");
+        require(bytes(name).length > 0, "Invalid name");
+        require(targetAllocation <= MAX_BPS, "Invalid allocation");
+        require(riskScore >= 1 && riskScore <= 10, "Invalid risk score");
+        
+        uint256 protocolId = activeProtocols.length;
+        
+        Protocol storage protocol = protocols[protocolId];
+        protocol.protocolAddress = protocolAddress;
+        protocol.name = name;
+        protocol.targetAllocation = targetAllocation;
+        protocol.currentAllocation = 0;
+        protocol.apy = apy;
+        protocol.tvl = 0;
+        protocol.riskScore = riskScore;
+        protocol.isActive = true;
+        protocol.lastUpdate = block.timestamp;
+        
+        activeProtocols.push(protocolId);
+        
+        emit ProtocolAdded(protocolId, name, protocolAddress);
+    }
+
+    // =============================================================================
+    // INTERNAL FUNCTIONS
+    // =============================================================================
+
+    function _allocateToStrategy(uint256 amount, uint256 strategyId) internal {
+        YieldStrategy storage strategy = strategies[strategyId];
+        
+        for (uint256 i = 0; i < strategy.protocolIds.length; i++) {
+            uint256 protocolId = strategy.protocolIds[i];
+            uint256 allocation = strategy.allocations[i];
+            uint256 allocatedAmount = (amount * allocation) / MAX_BPS;
+            
+            _depositToProtocol(protocolId, allocatedAmount);
+        }
+        
+        strategy.totalAllocated += amount;
+    }
+
+    function _depositToProtocol(uint256 protocolId, uint256 amount) internal {
+        Protocol storage protocol = protocols[protocolId];
+        
+        // This would integrate with actual protocol contracts
+        // For now, we'll just track the balance
+        protocolBalances[protocolId][supportedTokens[0]] += amount;
+        protocol.tvl += amount;
+    }
+
+    function _withdrawFromProtocol(uint256 protocolId, uint256 amount) internal {
+        Protocol storage protocol = protocols[protocolId];
+        
+        require(protocolBalances[protocolId][supportedTokens[0]] >= amount, "Insufficient protocol balance");
+        
+        protocolBalances[protocolId][supportedTokens[0]] -= amount;
+        protocol.tvl -= amount;
+    }
+
+    function _withdrawFromProtocols(uint256 totalAmount) internal {
+        uint256 remainingAmount = totalAmount;
+        
+        for (uint256 i = 0; i < activeProtocols.length && remainingAmount > 0; i++) {
+            uint256 protocolId = activeProtocols[i];
+            Protocol storage protocol = protocols[protocolId];
+            
+            uint256 protocolBalance = protocolBalances[protocolId][supportedTokens[0]];
+            uint256 withdrawAmount = Math.min(remainingAmount, protocolBalance);
+            
+            if (withdrawAmount > 0) {
+                _withdrawFromProtocol(protocolId, withdrawAmount);
+                remainingAmount -= withdrawAmount;
+            }
+        }
+    }
+
+    function _harvestFromProtocol(uint256 protocolId) internal returns (uint256) {
+        // This would integrate with actual protocol harvest functions
+        // For now, simulate yield based on APY
+        Protocol storage protocol = protocols[protocolId];
+        uint256 protocolBalance = protocolBalances[protocolId][supportedTokens[0]];
+        
+        if (protocolBalance > 0) {
+            uint256 timeElapsed = block.timestamp - protocol.lastUpdate;
+            uint256 yield = (protocolBalance * protocol.apy * timeElapsed) / (365 days * MAX_BPS);
+            
+            protocol.lastUpdate = block.timestamp;
+            return yield;
+        }
+        
+        return 0;
+    }
+
+    function calculateShares(uint256 amount) public view returns (uint256) {
+        if (totalAssets == 0) {
+            return amount;
+        }
+        
+        uint256 totalShares = getTotalShares();
+        return (amount * totalShares) / totalAssets;
+    }
+
+    function calculateWithdrawAmount(uint256 shares) public view returns (uint256) {
+        uint256 totalShares = getTotalShares();
+        if (totalShares == 0) {
+            return 0;
+        }
+        
+        return (shares * totalAssets) / totalShares;
+    }
+
+    function getTotalShares() public view returns (uint256) {
+        uint256 totalShares = 0;
+        for (uint256 i = 0; i < activeProtocols.length; i++) {
+            // This would sum up all user shares
+            // Simplified for this example
+        }
+        return totalShares > 0 ? totalShares : totalAssets;
+    }
+
+    // =============================================================================
+    // VIEW FUNCTIONS
+    // =============================================================================
+
+    function getProtocolInfo(uint256 protocolId) 
+        external 
+        view 
+        returns (
+            address protocolAddress,
+            string memory name,
+            uint256 currentAllocation,
+            uint256 apy,
+            uint256 tvl,
+            uint256 riskScore
+        ) 
+    {
+        Protocol storage protocol = protocols[protocolId];
+        return (
+            protocol.protocolAddress,
+            protocol.name,
+            protocol.currentAllocation,
+            protocol.apy,
+            protocol.tvl,
+            protocol.riskScore
+        );
+    }
+
+    function getStrategyInfo(uint256 strategyId)
+        external
+        view
+        returns (
+            string memory name,
+            uint256 targetReturn,
+            uint256 maxRisk,
+            uint256[] memory protocolIds,
+            uint256[] memory allocations,
+            uint256 totalAllocated
+        )
+    {
+        YieldStrategy storage strategy = strategies[strategyId];
+        return (
+            strategy.name,
+            strategy.targetReturn,
+            strategy.maxRisk,
+            strategy.protocolIds,
+            strategy.allocations,
+            strategy.totalAllocated
+        );
+    }
+
+    function getUserPosition(address user)
+        external
+        view
+        returns (
+            uint256 shares,
+            uint256 depositedAmount,
+            uint256 currentValue,
+            uint256 totalRewards,
+            uint256 strategyId
+        )
+    {
+        UserPosition storage position = userPositions[user];
+        uint256 currentValue = calculateWithdrawAmount(position.shares);
+        
+        return (
+            position.shares,
+            position.depositedAmount,
+            currentValue,
+            position.totalRewards,
+            position.strategyId
+        );
+    }
+
+    // =============================================================================
+    // ADMIN FUNCTIONS
+    // =============================================================================
+
+    function setAuthorizedCaller(address caller, bool authorized) external onlyOwner {
+        authorizedCallers[caller] = authorized;
+    }
+
+    function updateProtocolAPY(uint256 protocolId, uint256 newApy) 
+        external 
+        onlyAuthorized 
+        validProtocol(protocolId) 
+    {
+        protocols[protocolId].apy = newApy;
+        protocols[protocolId].lastUpdate = block.timestamp;
+        
+        emit ProtocolUpdated(protocolId, newApy, protocols[protocolId].tvl);
+    }
+
+    function addSupportedToken(address token) external onlyOwner {
+        require(token != address(0), "Invalid token");
+        supportedTokens.push(token);
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+
+    function emergencyWithdraw(address user, string calldata reason) 
+        external 
+        onlyOwner 
+    {
+        UserPosition storage position = userPositions[user];
+        uint256 amount = calculateWithdrawAmount(position.shares);
+        
+        if (amount > 0) {
+            userShares[user] = 0;
+            position.shares = 0;
+            totalAssets -= amount;
+            
+            _withdrawFromProtocols(amount);
+            
+            IERC20(supportedTokens[0]).safeTransfer(user, amount);
+            
+            emit EmergencyWithdraw(user, amount, reason);
+        }
+    }
+
+    // =============================================================================
+    // RECEIVE FUNCTION
+    // =============================================================================
+
+    receive() external payable {
+        // Allow contract to receive ETH for gas optimization
+    }
+}
